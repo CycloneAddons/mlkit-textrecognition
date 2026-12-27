@@ -1,0 +1,15 @@
+{
+  "name": "mlkit-textrecognition",
+  "version": "1.0.0",
+  "description": "High-performance native C++20 Node-API runtime for on-device ML Kit text recognition and TFLite inference with cross-platform prebuilds and pure-JS fallback.",
+  "main": "index.js",
+  "scripts": {
+    "install": "node scripts/postinstall.js",
+    "build": "node build.js",
+    "test": "node test/native.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
