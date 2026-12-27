@@ -4,7 +4,18 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { encodeGrayPNG } = require("../lib/core/image/png");
-const { InputImage, TextRecognition, TextRecognizerOptions, loadModel, runModel, inspectAllModels } = require("../index");
+const {
+  InputImage,
+  TextRecognition,
+  TextRecognizerOptions,
+  ChineseTextRecognizerOptions,
+  KoreanTextRecognizerOptions,
+  JapaneseTextRecognizerOptions,
+  DevanagariTextRecognizerOptions,
+  loadModel,
+  runModel,
+  inspectAllModels,
+} = require("../index");
 
 const ASSETS_DIR = path.resolve(__dirname, "..", "assets");
 const LATIN_DIR = path.join(ASSETS_DIR, "text-recognition-latin-16.0.1-models");
@@ -80,8 +91,31 @@ test("Android ML Kit-style InputImage + TextRecognition.getClient().process() re
   }
 });
 
+test("multi-script 1:1 Android ML Kit options (Chinese, Korean, Japanese, Devanagari) load lazily and run", async () => {
+  const tmpPng = path.join(os.tmpdir(), `mlkit_multiscript_${Date.now()}.png`);
+  fs.writeFileSync(tmpPng, renderWordPNG("HELLO", 4));
+  try {
+    const img = InputImage.fromFilePath(tmpPng);
+    const clients = [
+      [TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build()), "chinese", "zh"],
+      [TextRecognition.getClient(KoreanTextRecognizerOptions.DEFAULT_OPTIONS), "korean", "ko"],
+      [TextRecognition.getClient(new JapaneseTextRecognizerOptions.Builder().build()), "japanese", "ja"],
+      [TextRecognition.getClient(DevanagariTextRecognizerOptions.DEFAULT_OPTIONS), "devanagari", "hi"],
+    ];
+    for (const [client, expectedScript, expectedLang] of clients) {
+      assert.equal(client.script, expectedScript);
+      const res = await client.process(img);
+      assert.match(res.text, /HELL[OD0]/i);
+      assert.equal(res.blocks[0].lines[0].recognizedLanguage, expectedLang);
+      client.close();
+    }
+  } finally {
+    fs.unlinkSync(tmpPng);
+  }
+});
+
 test("inspectAllModels audits bundled TFL3 models in assets/", () => {
   const report = inspectAllModels(ASSETS_DIR);
-  assert.equal(report.length, 8);
-  assert.equal(report.filter((r) => r.runnableInCpp).length, 5);
+  assert.equal(report.length, 52);
+  assert.equal(report.filter((r) => r.runnableInCpp).length, 37);
 });

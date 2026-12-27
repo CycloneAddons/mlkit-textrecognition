@@ -16,7 +16,7 @@ function tryLoadNativeAddon() {
     try {
       return require(p);
     } catch {
-      // Fall through to next candidate or JS fallback
+      
     }
   }
   return null;
@@ -133,7 +133,16 @@ function inspectAllModels(rootDir) {
   return results;
 }
 
-const { InputImage, TextRecognition, TextRecognizerOptions, DEFAULT_LATIN_MODELS_DIR } = require("./lib/ocr")(
+const {
+  InputImage,
+  TextRecognition,
+  TextRecognizerOptions,
+  ChineseTextRecognizerOptions,
+  KoreanTextRecognizerOptions,
+  JapaneseTextRecognizerOptions,
+  DevanagariTextRecognizerOptions,
+  DEFAULT_LATIN_MODELS_DIR,
+} = require("./lib/ocr")(
   { loadModel, runModel, decodeImage, backend, IMPLEMENTED_OPS }
 );
 
@@ -144,6 +153,10 @@ module.exports = {
   InputImage,
   TextRecognition,
   TextRecognizerOptions,
+  ChineseTextRecognizerOptions,
+  KoreanTextRecognizerOptions,
+  JapaneseTextRecognizerOptions,
+  DevanagariTextRecognizerOptions,
   loadModel,
   runModel,
   decodeImage,
