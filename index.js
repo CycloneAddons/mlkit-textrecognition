@@ -72,6 +72,11 @@ function loadModel(modelPath) {
   };
 }
 
+function freeModel(modelId) {
+  if (native && typeof native.freeModel === "function") return native.freeModel(modelId);
+  return jsModels.delete(modelId);
+}
+
 function runModel(modelId, inputMap) {
   if (native) return native.runModel(modelId, inputMap);
   const m = jsModels.get(modelId);
@@ -80,6 +85,20 @@ function runModel(modelId, inputMap) {
   const out = {};
   for (const idx of m.outputs) out[idx] = vals[idx];
   return out;
+}
+
+function runModelSingle(modelId, inputFloat32) {
+  if (native && typeof native.runModelSingle === "function") {
+    return native.runModelSingle(modelId, inputFloat32);
+  }
+  return null;
+}
+
+function runCtcWindow(convId, lstmId, inputFloat32, startT, endT) {
+  if (native && typeof native.runCtcWindow === "function") {
+    return native.runCtcWindow(convId, lstmId, inputFloat32, startT, endT);
+  }
+  return null;
 }
 
 function decodeImage(imagePath) {
@@ -109,6 +128,8 @@ function inspectAllModels(rootDir) {
           const uniqueOps = [...new Set(m.ops)];
           const missingOps = uniqueOps.filter((op) => !IMPLEMENTED_OPS.has(op));
           const customOps = uniqueOps.filter((op) => op.startsWith("CUSTOM("));
+          // Release native model immediately to avoid leaking all 52 models in RAM
+          freeModel(m.id);
           results.push({
             path: path.relative(rootDir, full),
             id: m.id,
@@ -143,7 +164,7 @@ const {
   DevanagariTextRecognizerOptions,
   DEFAULT_LATIN_MODELS_DIR,
 } = require("./lib/ocr")(
-  { loadModel, runModel, decodeImage, backend, IMPLEMENTED_OPS }
+  { loadModel, freeModel, runModel, runModelSingle, runCtcWindow, decodeImage, backend, IMPLEMENTED_OPS }
 );
 
 module.exports = {
@@ -158,7 +179,10 @@ module.exports = {
   JapaneseTextRecognizerOptions,
   DevanagariTextRecognizerOptions,
   loadModel,
+  freeModel,
   runModel,
+  runModelSingle,
+  runCtcWindow,
   decodeImage,
   inspectAllModels,
 };

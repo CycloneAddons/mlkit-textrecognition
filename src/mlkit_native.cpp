@@ -145,8 +145,35 @@ struct Tensor {
   }
 };
 
+enum class OpKind : uint8_t {
+  COPY,
+  RELU,
+  RELU6,
+  LOGISTIC,
+  HARD_SWISH,
+  EXP,
+  SPACE_TO_DEPTH,
+  CONV_2D,
+  DEPTHWISE_CONV_2D,
+  MAX_POOL_2D,
+  AVERAGE_POOL_2D,
+  MEAN,
+  ADD,
+  MUL,
+  CONCATENATION,
+  FULLY_CONNECTED,
+  SOFTMAX,
+  LSTM,
+  CUSTOM_BINCOUNT,
+  CUSTOM_UNSORTED_SEG_SUM,
+  CUSTOM_NGRAM_HASH,
+  CUSTOM_KMEANS_LOOKUP,
+  OTHER,
+};
+
 struct OpNode {
   int32_t builtin = 0;
+  OpKind kind = OpKind::OTHER;
   std::string opName;
   std::string customName;
   std::vector<int32_t> inputs;
@@ -160,7 +187,44 @@ struct OpNode {
   float cellClip = 0.0f, projClip = 0.0f;
   uint8_t kernelType = 0;
   bool keepDims = false;
+  // Precomputed execution metadata (eliminates per-call checks & shape indirection)
+  bool doRelu = false;
+  bool doRelu6 = false;
+  bool isPointwise = false;
+  bool isPacked1x1 = false;
+  int32_t B = 0, H = 0, W = 0, Cin = 0, Cout = 0, Ho = 0, Wo = 0, padTop = 0, padLeft = 0;
+  const float* pIn0 = nullptr;
+  const float* pIn1 = nullptr;
+  const float* pIn2 = nullptr;
+  float* pOut0 = nullptr;
+  size_t outN = 0;
 };
+
+static inline OpKind classifyOp(const std::string& op) {
+  if (op == "QUANTIZE" || op == "DEQUANTIZE" || op == "RESHAPE" || op == "CAST") return OpKind::COPY;
+  if (op == "RELU") return OpKind::RELU;
+  if (op == "RELU6") return OpKind::RELU6;
+  if (op == "LOGISTIC") return OpKind::LOGISTIC;
+  if (op == "HARD_SWISH") return OpKind::HARD_SWISH;
+  if (op == "EXP") return OpKind::EXP;
+  if (op == "SPACE_TO_DEPTH") return OpKind::SPACE_TO_DEPTH;
+  if (op == "CONV_2D") return OpKind::CONV_2D;
+  if (op == "DEPTHWISE_CONV_2D") return OpKind::DEPTHWISE_CONV_2D;
+  if (op == "MAX_POOL_2D") return OpKind::MAX_POOL_2D;
+  if (op == "AVERAGE_POOL_2D") return OpKind::AVERAGE_POOL_2D;
+  if (op == "MEAN") return OpKind::MEAN;
+  if (op == "ADD") return OpKind::ADD;
+  if (op == "MUL") return OpKind::MUL;
+  if (op == "CONCATENATION") return OpKind::CONCATENATION;
+  if (op == "FULLY_CONNECTED") return OpKind::FULLY_CONNECTED;
+  if (op == "SOFTMAX") return OpKind::SOFTMAX;
+  if (op == "LSTM") return OpKind::LSTM;
+  if (op == "CUSTOM(Bincount)") return OpKind::CUSTOM_BINCOUNT;
+  if (op == "CUSTOM(UnsortedSegmentSum)") return OpKind::CUSTOM_UNSORTED_SEG_SUM;
+  if (op == "CUSTOM(NGramHash)") return OpKind::CUSTOM_NGRAM_HASH;
+  if (op == "CUSTOM(KmeansEmbeddingLookup)") return OpKind::CUSTOM_KMEANS_LOOKUP;
+  return OpKind::OTHER;
+}
 
 struct TFLiteModel {
   std::string path;
@@ -384,8 +448,84 @@ std::unique_ptr<TFLiteModel> parseModelFile(const std::string& filePath) {
 
   m->workspace.resize(m->tensors.size());
   for (size_t i = 0; i < m->tensors.size(); i++) {
-    if (m->tensors[i].hasConstData) m->workspace[i] = m->tensors[i].constData;
+    if (m->tensors[i].hasConstData) m->workspace[i] = std::move(m->tensors[i].constData);
     else m->workspace[i].resize(m->tensors[i].numElements(), 0.0f);
+  }
+
+  // Count weight tensor references so in-place packing is guaranteed safe
+  std::vector<int> wtUseCount(m->tensors.size(), 0);
+  for (const auto& node : m->ops) {
+    if (node.inputs.size() > 1 && node.inputs[1] >= 0) wtUseCount[node.inputs[1]]++;
+  }
+
+  // Precompute OpNode metadata and pack 1x1 CONV_2D weights into [Cout/8][K][8] panels
+  for (auto& node : m->ops) {
+    node.kind = classifyOp(node.opName);
+    const Tensor* tIn0 = (!node.inputs.empty() && node.inputs[0] >= 0) ? &m->tensors[node.inputs[0]] : nullptr;
+    const Tensor* tIn1 = (node.inputs.size() > 1 && node.inputs[1] >= 0) ? &m->tensors[node.inputs[1]] : nullptr;
+    const Tensor& tOut0 = m->tensors[node.outputs[0]];
+
+    const bool needQClamp = tOut0.typeId == 3 && !tOut0.zps.empty() && tOut0.zps[0] == 0 &&
+        !tOut0.scales.empty() && std::abs(tOut0.scales[0] * 255.0f - 6.0f) < 0.05f;
+    node.doRelu6 = (node.act == 3) || needQClamp;
+    node.doRelu = (!node.doRelu6) && (node.act == 1);
+
+    if (tIn0 && tIn0->shape.size() == 4) {
+      node.B = tIn0->shape[0]; node.H = tIn0->shape[1]; node.W = tIn0->shape[2]; node.Cin = tIn0->shape[3];
+    }
+    if (tOut0.shape.size() == 4) {
+      node.Ho = tOut0.shape[1]; node.Wo = tOut0.shape[2];
+    }
+
+    if (node.kind == OpKind::CONV_2D && tIn0 && tIn1 && tIn1->shape.size() == 4) {
+      node.Cout = tIn1->shape[0]; node.kh = tIn1->shape[1]; node.kw = tIn1->shape[2];
+      int padH = node.pad == 0 ? std::max(0, (node.Ho - 1) * node.sh + node.kh - node.H) : 0;
+      int padW = node.pad == 0 ? std::max(0, (node.Wo - 1) * node.sw + node.kw - node.W) : 0;
+      node.padTop = padH / 2;
+      node.padLeft = padW / 2;
+      node.isPointwise = (node.kh == 1 && node.kw == 1 && node.sh == 1 && node.sw == 1 &&
+                          node.padTop == 0 && node.padLeft == 0 && node.Ho == node.H && node.Wo == node.W);
+      int wtIdx = node.inputs[1];
+      if (node.isPointwise && node.Cout >= 8 && (node.Cout & 7) == 0 &&
+          wtIdx >= 0 && wtUseCount[wtIdx] == 1 && m->tensors[wtIdx].hasConstData) {
+        auto& wVec = m->workspace[wtIdx];
+        const int K = node.Cin;
+        const int Cout = node.Cout;
+        std::vector<float> packed(static_cast<size_t>(Cout) * K);
+        const int blocks = Cout >> 3;
+        for (int cb = 0; cb < blocks; cb++) {
+          const int cBase = cb << 3;
+          for (int k = 0; k < K; k++) {
+            float* dst = packed.data() + ((cb * K) + k) * 8;
+            for (int r = 0; r < 8; r++) {
+              dst[r] = wVec[(cBase + r) * K + k];
+            }
+          }
+        }
+        wVec = std::move(packed);
+        node.isPacked1x1 = true;
+      }
+    } else if (node.kind == OpKind::DEPTHWISE_CONV_2D && tIn0 && tIn1 && tIn1->shape.size() == 4) {
+      node.kh = tIn1->shape[1]; node.kw = tIn1->shape[2]; node.Cout = tIn1->shape[3];
+      int padH = node.pad == 0 ? std::max(0, (node.Ho - 1) * node.sh + node.kh - node.H) : 0;
+      int padW = node.pad == 0 ? std::max(0, (node.Wo - 1) * node.sw + node.kw - node.W) : 0;
+      node.padTop = padH / 2;
+      node.padLeft = padW / 2;
+    } else if ((node.kind == OpKind::MAX_POOL_2D || node.kind == OpKind::AVERAGE_POOL_2D) && tIn0) {
+      int padH = node.pad == 0 ? std::max(0, (node.Ho - 1) * node.sh + node.kh - node.H) : 0;
+      int padW = node.pad == 0 ? std::max(0, (node.Wo - 1) * node.sw + node.kw - node.W) : 0;
+      node.padTop = padH / 2;
+      node.padLeft = padW / 2;
+    } else if (node.kind == OpKind::FULLY_CONNECTED && tIn1 && tIn1->shape.size() == 2) {
+      node.Cout = tIn1->shape[0];
+      node.Cin = tIn1->shape[1];
+    }
+
+    node.pIn0 = (!node.inputs.empty() && node.inputs[0] >= 0) ? m->workspace[node.inputs[0]].data() : nullptr;
+    node.pIn1 = (node.inputs.size() > 1 && node.inputs[1] >= 0) ? m->workspace[node.inputs[1]].data() : nullptr;
+    node.pIn2 = (node.inputs.size() > 2 && node.inputs[2] >= 0) ? m->workspace[node.inputs[2]].data() : nullptr;
+    node.pOut0 = m->workspace[node.outputs[0]].data();
+    node.outN = m->workspace[node.outputs[0]].size();
   }
   return m;
 }
@@ -403,6 +543,10 @@ static inline float hsum256(__m256 v) {
 
 __attribute__((target("avx2,fma")))
 void convDot4Avx2(const float* patch, const float* wt, const float* bias, float* dst, int K, int Cout, uint8_t act, const Tensor& outT) {
+  const bool needQClamp = outT.typeId == 3 && !outT.zps.empty() && outT.zps[0] == 0 &&
+      !outT.scales.empty() && std::abs(outT.scales[0] * 255.0f - 6.0f) < 0.05f;
+  const bool doRelu6 = (act == 3) || needQClamp;
+  const bool doRelu = (!doRelu6) && (act == 1);
   int co = 0;
   for (; co + 3 < Cout; co += 4) {
     const float* w0 = wt + (co + 0) * K;
@@ -432,17 +576,266 @@ void convDot4Avx2(const float* patch, const float* wt, const float* bias, float*
       r2 += p * w2[k];
       r3 += p * w3[k];
     }
-    dst[co + 0] = applyAct(r0, act, outT);
-    dst[co + 1] = applyAct(r1, act, outT);
-    dst[co + 2] = applyAct(r2, act, outT);
-    dst[co + 3] = applyAct(r3, act, outT);
+    if (doRelu6) {
+      r0 = r0 < 0.0f ? 0.0f : (r0 > 6.0f ? 6.0f : r0);
+      r1 = r1 < 0.0f ? 0.0f : (r1 > 6.0f ? 6.0f : r1);
+      r2 = r2 < 0.0f ? 0.0f : (r2 > 6.0f ? 6.0f : r2);
+      r3 = r3 < 0.0f ? 0.0f : (r3 > 6.0f ? 6.0f : r3);
+    } else if (doRelu) {
+      if (r0 < 0.0f) r0 = 0.0f;
+      if (r1 < 0.0f) r1 = 0.0f;
+      if (r2 < 0.0f) r2 = 0.0f;
+      if (r3 < 0.0f) r3 = 0.0f;
+    }
+    dst[co + 0] = r0;
+    dst[co + 1] = r1;
+    dst[co + 2] = r2;
+    dst[co + 3] = r3;
   }
   for (; co < Cout; co++) {
     const float* w = wt + co * K;
-    float r = bias ? bias[co] : 0.0f;
-    for (int k = 0; k < K; k++) r += patch[k] * w[k];
-    dst[co] = applyAct(r, act, outT);
+    __m256 s0 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < K; k += 8) {
+      s0 = _mm256_fmadd_ps(_mm256_loadu_ps(patch + k), _mm256_loadu_ps(w + k), s0);
+    }
+    float r = (bias ? bias[co] : 0.0f) + hsum256(s0);
+    for (; k < K; k++) r += patch[k] * w[k];
+    dst[co] = doRelu6 ? (r < 0.0f ? 0.0f : (r > 6.0f ? 6.0f : r)) : (doRelu ? (r < 0.0f ? 0.0f : r) : r);
   }
+}
+
+__attribute__((target("avx2,fma")))
+void fcAvx2(const float* in, const float* wt, const float* bias, float* dst, int In, int Out, uint8_t act, const Tensor& outT) {
+  convDot4Avx2(in, wt, bias, dst, In, Out, act, outT);
+}
+
+__attribute__((target("avx2,fma")))
+void lstmMatVecAvx2(const float* x, const float* hPrev, const float* wt, const float* bias, float* acc, int In, int H) {
+  const int stride = In + H;
+  const int G = 4 * H;
+  int g = 0;
+  for (; g + 3 < G; g += 4) {
+    const float* w0 = wt + (g + 0) * stride;
+    const float* w1 = wt + (g + 1) * stride;
+    const float* w2 = wt + (g + 2) * stride;
+    const float* w3 = wt + (g + 3) * stride;
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < In; i += 8) {
+      __m256 xv = _mm256_loadu_ps(x + i);
+      s0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w0 + i), s0);
+      s1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w1 + i), s1);
+      s2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w2 + i), s2);
+      s3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w3 + i), s3);
+    }
+    int j = 0;
+    for (; j + 7 < H; j += 8) {
+      __m256 hv = _mm256_loadu_ps(hPrev + j);
+      s0 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w0 + In + j), s0);
+      s1 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w1 + In + j), s1);
+      s2 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w2 + In + j), s2);
+      s3 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w3 + In + j), s3);
+    }
+    float r0 = bias[g + 0] + hsum256(s0);
+    float r1 = bias[g + 1] + hsum256(s1);
+    float r2 = bias[g + 2] + hsum256(s2);
+    float r3 = bias[g + 3] + hsum256(s3);
+    for (; i < In; i++) {
+      float xv = x[i];
+      r0 += xv * w0[i]; r1 += xv * w1[i]; r2 += xv * w2[i]; r3 += xv * w3[i];
+    }
+    for (; j < H; j++) {
+      float hv = hPrev[j];
+      r0 += hv * w0[In + j]; r1 += hv * w1[In + j]; r2 += hv * w2[In + j]; r3 += hv * w3[In + j];
+    }
+    acc[g + 0] = r0; acc[g + 1] = r1; acc[g + 2] = r2; acc[g + 3] = r3;
+  }
+  for (; g < G; g++) {
+    const float* row = wt + g * stride;
+    float s = bias[g];
+    for (int i = 0; i < In; i++) s += x[i] * row[i];
+    for (int j = 0; j < H; j++) s += hPrev[j] * row[In + j];
+    acc[g] = s;
+  }
+}
+
+__attribute__((target("avx2,fma")))
+void conv1x1PackedSgemmAvx2(const float* src, const float* wPacked, const float* bias, float* dst,
+                            int pixels, int K, int Cout, bool doRelu, bool doRelu6) {
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vSix = _mm256_set1_ps(6.0f);
+  const int blocks8 = Cout >> 3;
+
+  // Tile 4 pixels x 16 output channels (8 YMM accumulators, zero hsum256!)
+  int cb = 0;
+  for (; cb + 1 < blocks8; cb += 2) {
+    const float* wp0 = wPacked + (cb * K) * 8;
+    const float* wp1 = wp0 + K * 8;
+    const __m256 b0 = bias ? _mm256_loadu_ps(bias + cb * 8) : vZero;
+    const __m256 b1 = bias ? _mm256_loadu_ps(bias + (cb + 1) * 8) : vZero;
+
+    int p = 0;
+    for (; p + 3 < pixels; p += 4) {
+      __m256 c00 = b0, c01 = b1;
+      __m256 c10 = b0, c11 = b1;
+      __m256 c20 = b0, c21 = b1;
+      __m256 c30 = b0, c31 = b1;
+      const float* s0 = src + (p + 0) * K;
+      const float* s1 = src + (p + 1) * K;
+      const float* s2 = src + (p + 2) * K;
+      const float* s3 = src + (p + 3) * K;
+
+      for (int k = 0; k < K; k++) {
+        const __m256 w0 = _mm256_loadu_ps(wp0 + k * 8);
+        const __m256 w1 = _mm256_loadu_ps(wp1 + k * 8);
+        const __m256 p0 = _mm256_set1_ps(s0[k]);
+        c00 = _mm256_fmadd_ps(p0, w0, c00);
+        c01 = _mm256_fmadd_ps(p0, w1, c01);
+        const __m256 p1 = _mm256_set1_ps(s1[k]);
+        c10 = _mm256_fmadd_ps(p1, w0, c10);
+        c11 = _mm256_fmadd_ps(p1, w1, c11);
+        const __m256 p2 = _mm256_set1_ps(s2[k]);
+        c20 = _mm256_fmadd_ps(p2, w0, c20);
+        c21 = _mm256_fmadd_ps(p2, w1, c21);
+        const __m256 p3 = _mm256_set1_ps(s3[k]);
+        c30 = _mm256_fmadd_ps(p3, w0, c30);
+        c31 = _mm256_fmadd_ps(p3, w1, c31);
+      }
+
+      if (doRelu6) {
+        c00 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c00));
+        c01 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c01));
+        c10 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c10));
+        c11 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c11));
+        c20 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c20));
+        c21 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c21));
+        c30 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c30));
+        c31 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c31));
+      } else if (doRelu) {
+        c00 = _mm256_max_ps(vZero, c00); c01 = _mm256_max_ps(vZero, c01);
+        c10 = _mm256_max_ps(vZero, c10); c11 = _mm256_max_ps(vZero, c11);
+        c20 = _mm256_max_ps(vZero, c20); c21 = _mm256_max_ps(vZero, c21);
+        c30 = _mm256_max_ps(vZero, c30); c31 = _mm256_max_ps(vZero, c31);
+      }
+
+      const int cOff = cb * 8;
+      _mm256_storeu_ps(dst + (p + 0) * Cout + cOff, c00);
+      _mm256_storeu_ps(dst + (p + 0) * Cout + cOff + 8, c01);
+      _mm256_storeu_ps(dst + (p + 1) * Cout + cOff, c10);
+      _mm256_storeu_ps(dst + (p + 1) * Cout + cOff + 8, c11);
+      _mm256_storeu_ps(dst + (p + 2) * Cout + cOff, c20);
+      _mm256_storeu_ps(dst + (p + 2) * Cout + cOff + 8, c21);
+      _mm256_storeu_ps(dst + (p + 3) * Cout + cOff, c30);
+      _mm256_storeu_ps(dst + (p + 3) * Cout + cOff + 8, c31);
+    }
+
+    for (; p < pixels; p++) {
+      __m256 c0 = b0, c1 = b1;
+      const float* s = src + p * K;
+      for (int k = 0; k < K; k++) {
+        const __m256 pv = _mm256_set1_ps(s[k]);
+        c0 = _mm256_fmadd_ps(pv, _mm256_loadu_ps(wp0 + k * 8), c0);
+        c1 = _mm256_fmadd_ps(pv, _mm256_loadu_ps(wp1 + k * 8), c1);
+      }
+      if (doRelu6) {
+        c0 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c0));
+        c1 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c1));
+      } else if (doRelu) {
+        c0 = _mm256_max_ps(vZero, c0);
+        c1 = _mm256_max_ps(vZero, c1);
+      }
+      _mm256_storeu_ps(dst + p * Cout + cb * 8, c0);
+      _mm256_storeu_ps(dst + p * Cout + cb * 8 + 8, c1);
+    }
+  }
+
+  // Remaining single 8-channel block (if Cout % 16 == 8)
+  for (; cb < blocks8; cb++) {
+    const float* wp0 = wPacked + (cb * K) * 8;
+    const __m256 b0 = bias ? _mm256_loadu_ps(bias + cb * 8) : vZero;
+    for (int p = 0; p < pixels; p++) {
+      __m256 c0 = b0;
+      const float* s = src + p * K;
+      for (int k = 0; k < K; k++) {
+        c0 = _mm256_fmadd_ps(_mm256_set1_ps(s[k]), _mm256_loadu_ps(wp0 + k * 8), c0);
+      }
+      if (doRelu6) c0 = _mm256_min_ps(vSix, _mm256_max_ps(vZero, c0));
+      else if (doRelu) c0 = _mm256_max_ps(vZero, c0);
+      _mm256_storeu_ps(dst + p * Cout + cb * 8, c0);
+    }
+  }
+}
+
+void conv1x1PackedScalar(const float* src, const float* wPacked, const float* bias, float* dst,
+                         int pixels, int K, int Cout, bool doRelu, bool doRelu6) {
+  const int blocks8 = Cout >> 3;
+  for (int p = 0; p < pixels; p++) {
+    const float* s = src + p * K;
+    float* d = dst + p * Cout;
+    for (int cb = 0; cb < blocks8; cb++) {
+      const float* wp = wPacked + (cb * K) * 8;
+      float r[8];
+      for (int q = 0; q < 8; q++) r[q] = bias ? bias[cb * 8 + q] : 0.0f;
+      for (int k = 0; k < K; k++) {
+        float sv = s[k];
+        const float* wk = wp + k * 8;
+        for (int q = 0; q < 8; q++) r[q] += sv * wk[q];
+      }
+      for (int q = 0; q < 8; q++) {
+        float v = r[q];
+        if (doRelu6) v = v < 0.0f ? 0.0f : (v > 6.0f ? 6.0f : v);
+        else if (doRelu && v < 0.0f) v = 0.0f;
+        d[cb * 8 + q] = v;
+      }
+    }
+  }
+}
+
+__attribute__((target("avx2,fma")))
+void applyActAvx2(float* dst, int C, bool doRelu, bool doRelu6) {
+  if (!doRelu && !doRelu6) return;
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vSix = _mm256_set1_ps(6.0f);
+  int c = 0;
+  if (doRelu6) {
+    for (; c + 7 < C; c += 8) {
+      __m256 v = _mm256_loadu_ps(dst + c);
+      _mm256_storeu_ps(dst + c, _mm256_min_ps(vSix, _mm256_max_ps(vZero, v)));
+    }
+    for (; c < C; c++) dst[c] = dst[c] < 0.0f ? 0.0f : (dst[c] > 6.0f ? 6.0f : dst[c]);
+  } else {
+    for (; c + 7 < C; c += 8) {
+      __m256 v = _mm256_loadu_ps(dst + c);
+      _mm256_storeu_ps(dst + c, _mm256_max_ps(vZero, v));
+    }
+    for (; c < C; c++) if (dst[c] < 0.0f) dst[c] = 0.0f;
+  }
+}
+
+__attribute__((target("avx2,fma")))
+void dwAccumAvx2(float* acc, const float* sPtr, const float* wPtr, int C) {
+  int c = 0;
+  for (; c + 7 < C; c += 8) {
+    __m256 av = _mm256_loadu_ps(acc + c);
+    av = _mm256_fmadd_ps(_mm256_loadu_ps(sPtr + c), _mm256_loadu_ps(wPtr + c), av);
+    _mm256_storeu_ps(acc + c, av);
+  }
+  for (; c < C; c++) acc[c] += sPtr[c] * wPtr[c];
+}
+
+__attribute__((target("avx2,fma")))
+void maxPoolRowAvx2(float* dst, const float* sPtr, int C) {
+  int c = 0;
+  for (; c + 7 < C; c += 8) {
+    __m256 dv = _mm256_loadu_ps(dst + c);
+    __m256 sv = _mm256_loadu_ps(sPtr + c);
+    _mm256_storeu_ps(dst + c, _mm256_max_ps(dv, sv));
+  }
+  for (; c < C; c++) if (sPtr[c] > dst[c]) dst[c] = sPtr[c];
 }
 #endif
 
@@ -467,291 +860,375 @@ void executeModel(TFLiteModel& m) {
     const Tensor* tIn1 = (node.inputs.size() > 1 && node.inputs[1] >= 0) ? &m.tensors[node.inputs[1]] : nullptr;
     const Tensor& tOut0 = m.tensors[node.outputs[0]];
 
-    const float* vIn0 = (!node.inputs.empty() && node.inputs[0] >= 0) ? m.workspace[node.inputs[0]].data() : nullptr;
-    const float* vIn1 = (node.inputs.size() > 1 && node.inputs[1] >= 0) ? m.workspace[node.inputs[1]].data() : nullptr;
-    const float* vIn2 = (node.inputs.size() > 2 && node.inputs[2] >= 0) ? m.workspace[node.inputs[2]].data() : nullptr;
-    float* vOut0 = m.workspace[node.outputs[0]].data();
-    size_t outN = m.workspace[node.outputs[0]].size();
+    const float* vIn0 = node.pIn0;
+    const float* vIn1 = node.pIn1;
+    const float* vIn2 = node.pIn2;
+    float* vOut0 = node.pOut0;
+    size_t outN = node.outN;
 
-    const std::string& op = node.opName;
-    if (op == "QUANTIZE" || op == "DEQUANTIZE" || op == "RESHAPE" || op == "CAST") {
-      std::memcpy(vOut0, vIn0, std::min(outN, m.workspace[node.inputs[0]].size()) * sizeof(float));
-    } else if (op == "RELU") {
-      for (size_t i = 0; i < outN; i++) vOut0[i] = vIn0[i] > 0.0f ? vIn0[i] : 0.0f;
-    } else if (op == "RELU6") {
-      for (size_t i = 0; i < outN; i++) vOut0[i] = std::min(6.0f, std::max(0.0f, vIn0[i]));
-    } else if (op == "LOGISTIC") {
-      for (size_t i = 0; i < outN; i++) vOut0[i] = 1.0f / (1.0f + std::exp(-vIn0[i]));
-    } else if (op == "HARD_SWISH") {
-      for (size_t i = 0; i < outN; i++) {
-        float x = vIn0[i];
-        vOut0[i] = x * std::min(6.0f, std::max(0.0f, x + 3.0f)) / 6.0f;
-      }
-    } else if (op == "EXP") {
-      for (size_t i = 0; i < outN; i++) vOut0[i] = std::exp(vIn0[i]);
-    } else if (op == "SPACE_TO_DEPTH") {
-      int B = tIn0->shape[0], H = tIn0->shape[1], W = tIn0->shape[2], C = tIn0->shape[3];
-      int bs = node.blockSize, Ho = H / bs, Wo = W / bs, Co = C * bs * bs;
-      for (int b = 0; b < B; b++) {
-        for (int h = 0; h < H; h++) {
-          int ho = h / bs, bh = h % bs;
-          for (int w = 0; w < W; w++) {
-            int wo = w / bs, bw = w % bs;
-            const float* src = vIn0 + ((b * H + h) * W + w) * C;
-            float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * Co + (bh * bs + bw) * C;
-            std::memcpy(dst, src, C * sizeof(float));
+    switch (node.kind) {
+      case OpKind::COPY:
+        std::memcpy(vOut0, vIn0, std::min(outN, m.workspace[node.inputs[0]].size()) * sizeof(float));
+        break;
+      case OpKind::RELU:
+        for (size_t i = 0; i < outN; i++) vOut0[i] = vIn0[i] > 0.0f ? vIn0[i] : 0.0f;
+        break;
+      case OpKind::RELU6:
+        for (size_t i = 0; i < outN; i++) vOut0[i] = std::min(6.0f, std::max(0.0f, vIn0[i]));
+        break;
+      case OpKind::LOGISTIC:
+        for (size_t i = 0; i < outN; i++) vOut0[i] = 1.0f / (1.0f + std::exp(-vIn0[i]));
+        break;
+      case OpKind::HARD_SWISH:
+        for (size_t i = 0; i < outN; i++) {
+          float x = vIn0[i];
+          vOut0[i] = x * std::min(6.0f, std::max(0.0f, x + 3.0f)) / 6.0f;
+        }
+        break;
+      case OpKind::EXP:
+        for (size_t i = 0; i < outN; i++) vOut0[i] = std::exp(vIn0[i]);
+        break;
+      case OpKind::SPACE_TO_DEPTH: {
+        const int B = node.B, H = node.H, W = node.W, C = node.Cin;
+        const int bs = node.blockSize, Ho = H / bs, Wo = W / bs, Co = C * bs * bs;
+        for (int b = 0; b < B; b++) {
+          for (int h = 0; h < H; h++) {
+            const int ho = h / bs, bh = h % bs;
+            for (int w = 0; w < W; w++) {
+              const int wo = w / bs, bw = w % bs;
+              const float* src = vIn0 + ((b * H + h) * W + w) * C;
+              float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * Co + (bh * bs + bw) * C;
+              if (C == 1) *dst = *src;
+              else std::memcpy(dst, src, C * sizeof(float));
+            }
           }
         }
+        break;
       }
-    } else if (op == "CONV_2D") {
-      int B = tIn0->shape[0], H = tIn0->shape[1], W = tIn0->shape[2], Cin = tIn0->shape[3];
-      int Cout = tIn1->shape[0], Kh = tIn1->shape[1], Kw = tIn1->shape[2];
-      int Ho = tOut0.shape[1], Wo = tOut0.shape[2];
-      int padH = node.pad == 0 ? std::max(0, (Ho - 1) * node.sh + Kh - H) : 0;
-      int padW = node.pad == 0 ? std::max(0, (Wo - 1) * node.sw + Kw - W) : 0;
-      int padTop = padH / 2, padLeft = padW / 2;
-      int fStride = Kh * Kw * Cin;
-      m.im2col.resize(fStride);
-      float* patch = m.im2col.data();
-
-      for (int b = 0; b < B; b++) {
-        for (int ho = 0; ho < Ho; ho++) {
-          for (int wo = 0; wo < Wo; wo++) {
-            for (int kh = 0; kh < Kh; kh++) {
-              int hi = ho * node.sh + kh - padTop;
-              int pRow = kh * Kw * Cin;
-              if (hi < 0 || hi >= H) {
-                std::fill(patch + pRow, patch + pRow + Kw * Cin, 0.0f);
-                continue;
-              }
-              int rowOff = (b * H + hi) * W;
-              for (int kw = 0; kw < Kw; kw++) {
-                int wi = wo * node.sw + kw - padLeft;
-                float* pDst = patch + pRow + kw * Cin;
-                if (wi < 0 || wi >= W) {
-                  std::fill(pDst, pDst + Cin, 0.0f);
-                } else {
-                  std::memcpy(pDst, vIn0 + (rowOff + wi) * Cin, Cin * sizeof(float));
-                }
-              }
-            }
-            float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * Cout;
+      case OpKind::CONV_2D: {
+        const int B = node.B, H = node.H, W = node.W, Cin = node.Cin;
+        const int Cout = node.Cout, Kh = node.kh, Kw = node.kw;
+        const int Ho = node.Ho, Wo = node.Wo;
+        if (node.isPacked1x1) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            if (hasAvx2Fma) {
-              convDot4Avx2(patch, vIn1, vIn2, dst, fStride, Cout, node.act, tOut0);
-            } else {
-              convDotScalar(patch, vIn1, vIn2, dst, fStride, Cout, node.act, tOut0);
-            }
+          if (hasAvx2Fma) {
+            conv1x1PackedSgemmAvx2(vIn0, vIn1, vIn2, vOut0, B * H * W, Cin, Cout, node.doRelu, node.doRelu6);
+          } else {
+            conv1x1PackedScalar(vIn0, vIn1, vIn2, vOut0, B * H * W, Cin, Cout, node.doRelu, node.doRelu6);
+          }
 #else
-            convDotScalar(patch, vIn1, vIn2, dst, fStride, Cout, node.act, tOut0);
+          conv1x1PackedScalar(vIn0, vIn1, vIn2, vOut0, B * H * W, Cin, Cout, node.doRelu, node.doRelu6);
+#endif
+        } else if (node.isPointwise) {
+          const int pixels = B * H * W;
+          for (int p = 0; p < pixels; p++) {
+            const float* src = vIn0 + p * Cin;
+            float* dst = vOut0 + p * Cout;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (hasAvx2Fma) convDot4Avx2(src, vIn1, vIn2, dst, Cin, Cout, node.act, tOut0);
+            else convDotScalar(src, vIn1, vIn2, dst, Cin, Cout, node.act, tOut0);
+#else
+            convDotScalar(src, vIn1, vIn2, dst, Cin, Cout, node.act, tOut0);
 #endif
           }
-        }
-      }
-    } else if (op == "DEPTHWISE_CONV_2D") {
-      int B = tIn0->shape[0], H = tIn0->shape[1], W = tIn0->shape[2], Cin = tIn0->shape[3];
-      int Kh = tIn1->shape[1], Kw = tIn1->shape[2], Cout = tIn1->shape[3];
-      int Ho = tOut0.shape[1], Wo = tOut0.shape[2];
-      int padH = node.pad == 0 ? std::max(0, (Ho - 1) * node.sh + Kh - H) : 0;
-      int padW = node.pad == 0 ? std::max(0, (Wo - 1) * node.sw + Kw - W) : 0;
-      int padTop = padH / 2, padLeft = padW / 2;
-      acc.resize(Cout);
-
-      for (int b = 0; b < B; b++) {
-        for (int ho = 0; ho < Ho; ho++) {
-          for (int wo = 0; wo < Wo; wo++) {
-            if (vIn2) std::memcpy(acc.data(), vIn2, Cout * sizeof(float));
-            else std::fill(acc.begin(), acc.end(), 0.0f);
-            for (int kh = 0; kh < Kh; kh++) {
-              int hi = ho * node.sh + kh - padTop;
-              if (hi < 0 || hi >= H) continue;
-              for (int kw = 0; kw < Kw; kw++) {
-                int wi = wo * node.sw + kw - padLeft;
-                if (wi < 0 || wi >= W) continue;
-                const float* sPtr = vIn0 + ((b * H + hi) * W + wi) * Cin;
-                const float* wPtr = vIn1 + (kh * Kw + kw) * Cout;
-                for (int c = 0; c < Cout; c++) acc[c] += sPtr[c] * wPtr[c];
+        } else {
+          const int padTop = node.padTop, padLeft = node.padLeft;
+          const int fStride = Kh * Kw * Cin;
+          m.im2col.resize(fStride);
+          float* patch = m.im2col.data();
+          for (int b = 0; b < B; b++) {
+            for (int ho = 0; ho < Ho; ho++) {
+              for (int wo = 0; wo < Wo; wo++) {
+                for (int kh = 0; kh < Kh; kh++) {
+                  const int hi = ho * node.sh + kh - padTop;
+                  const int pRow = kh * Kw * Cin;
+                  if (hi < 0 || hi >= H) {
+                    std::fill(patch + pRow, patch + pRow + Kw * Cin, 0.0f);
+                    continue;
+                  }
+                  const int rowOff = (b * H + hi) * W;
+                  for (int kw = 0; kw < Kw; kw++) {
+                    const int wi = wo * node.sw + kw - padLeft;
+                    float* pDst = patch + pRow + kw * Cin;
+                    if (wi < 0 || wi >= W) std::fill(pDst, pDst + Cin, 0.0f);
+                    else std::memcpy(pDst, vIn0 + (rowOff + wi) * Cin, Cin * sizeof(float));
+                  }
+                }
+                float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * Cout;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (hasAvx2Fma) convDot4Avx2(patch, vIn1, vIn2, dst, fStride, Cout, node.act, tOut0);
+                else convDotScalar(patch, vIn1, vIn2, dst, fStride, Cout, node.act, tOut0);
+#else
+                convDotScalar(patch, vIn1, vIn2, dst, fStride, Cout, node.act, tOut0);
+#endif
               }
             }
-            float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * Cout;
-            for (int c = 0; c < Cout; c++) dst[c] = applyAct(acc[c], node.act, tOut0);
           }
         }
+        break;
       }
-    } else if (op == "MAX_POOL_2D") {
-      int B = tIn0->shape[0], H = tIn0->shape[1], W = tIn0->shape[2], C = tIn0->shape[3];
-      int Ho = tOut0.shape[1], Wo = tOut0.shape[2];
-      int padH = node.pad == 0 ? std::max(0, (Ho - 1) * node.sh + node.kh - H) : 0;
-      int padW = node.pad == 0 ? std::max(0, (Wo - 1) * node.sw + node.kw - W) : 0;
-      int padTop = padH / 2, padLeft = padW / 2;
-      for (int b = 0; b < B; b++) {
-        for (int ho = 0; ho < Ho; ho++) {
-          for (int wo = 0; wo < Wo; wo++) {
-            float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * C;
-            for (int c = 0; c < C; c++) dst[c] = -1e30f;
-            for (int y = 0; y < node.kh; y++) {
-              int hi = ho * node.sh + y - padTop;
-              if (hi < 0 || hi >= H) continue;
-              for (int x = 0; x < node.kw; x++) {
-                int wi = wo * node.sw + x - padLeft;
-                if (wi < 0 || wi >= W) continue;
-                const float* sPtr = vIn0 + ((b * H + hi) * W + wi) * C;
-                for (int c = 0; c < C; c++) {
-                  if (sPtr[c] > dst[c]) dst[c] = sPtr[c];
+      case OpKind::DEPTHWISE_CONV_2D: {
+        const int B = node.B, H = node.H, W = node.W, Cin = node.Cin;
+        const int Kh = node.kh, Kw = node.kw, Cout = node.Cout;
+        const int Ho = node.Ho, Wo = node.Wo;
+        const int padTop = node.padTop, padLeft = node.padLeft;
+        const bool sameC = (Cin == Cout);
+        for (int b = 0; b < B; b++) {
+          for (int ho = 0; ho < Ho; ho++) {
+            for (int wo = 0; wo < Wo; wo++) {
+              float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * Cout;
+              if (vIn2) std::memcpy(dst, vIn2, Cout * sizeof(float));
+              else std::fill(dst, dst + Cout, 0.0f);
+              for (int kh = 0; kh < Kh; kh++) {
+                const int hi = ho * node.sh + kh - padTop;
+                if (hi < 0 || hi >= H) continue;
+                const int rowBase = (b * H + hi) * W;
+                const int kBase = kh * Kw;
+                for (int kw = 0; kw < Kw; kw++) {
+                  const int wi = wo * node.sw + kw - padLeft;
+                  if (wi < 0 || wi >= W) continue;
+                  const float* sPtr = vIn0 + (rowBase + wi) * Cin;
+                  const float* wPtr = vIn1 + (kBase + kw) * Cout;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                  if (hasAvx2Fma && sameC) dwAccumAvx2(dst, sPtr, wPtr, Cout);
+                  else for (int c = 0; c < Cout; c++) dst[c] += sPtr[c] * wPtr[c];
+#else
+                  for (int c = 0; c < Cout; c++) dst[c] += sPtr[c] * wPtr[c];
+#endif
                 }
               }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+              if (hasAvx2Fma) applyActAvx2(dst, Cout, node.doRelu, node.doRelu6);
+              else for (int c = 0; c < Cout; c++) dst[c] = applyAct(dst[c], node.act, tOut0);
+#else
+              for (int c = 0; c < Cout; c++) dst[c] = applyAct(dst[c], node.act, tOut0);
+#endif
             }
-            for (int c = 0; c < C; c++) dst[c] = applyAct(dst[c] < -1e29f ? 0.0f : dst[c], node.act, tOut0);
           }
         }
+        break;
       }
-    } else if (op == "AVERAGE_POOL_2D") {
-      int B = tIn0->shape[0], H = tIn0->shape[1], W = tIn0->shape[2], C = tIn0->shape[3];
-      int Ho = tOut0.shape[1], Wo = tOut0.shape[2];
-      int padH = node.pad == 0 ? std::max(0, (Ho - 1) * node.sh + node.kh - H) : 0;
-      int padW = node.pad == 0 ? std::max(0, (Wo - 1) * node.sw + node.kw - W) : 0;
-      int padTop = padH / 2, padLeft = padW / 2;
-      for (int b = 0; b < B; b++) {
-        for (int ho = 0; ho < Ho; ho++) {
-          for (int wo = 0; wo < Wo; wo++) {
-            float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * C;
+      case OpKind::MAX_POOL_2D: {
+        const int B = node.B, H = node.H, W = node.W, C = node.Cin;
+        const int Ho = node.Ho, Wo = node.Wo, padTop = node.padTop, padLeft = node.padLeft;
+        for (int b = 0; b < B; b++) {
+          for (int ho = 0; ho < Ho; ho++) {
+            for (int wo = 0; wo < Wo; wo++) {
+              float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * C;
+              for (int c = 0; c < C; c++) dst[c] = -1e30f;
+              for (int y = 0; y < node.kh; y++) {
+                const int hi = ho * node.sh + y - padTop;
+                if (hi < 0 || hi >= H) continue;
+                for (int x = 0; x < node.kw; x++) {
+                  const int wi = wo * node.sw + x - padLeft;
+                  if (wi < 0 || wi >= W) continue;
+                  const float* sPtr = vIn0 + ((b * H + hi) * W + wi) * C;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                  if (hasAvx2Fma) maxPoolRowAvx2(dst, sPtr, C);
+                  else for (int c = 0; c < C; c++) if (sPtr[c] > dst[c]) dst[c] = sPtr[c];
+#else
+                  for (int c = 0; c < C; c++) if (sPtr[c] > dst[c]) dst[c] = sPtr[c];
+#endif
+                }
+              }
+              for (int c = 0; c < C; c++) dst[c] = applyAct(dst[c] < -1e29f ? 0.0f : dst[c], node.act, tOut0);
+            }
+          }
+        }
+        break;
+      }
+      case OpKind::AVERAGE_POOL_2D: {
+        const int B = node.B, H = node.H, W = node.W, C = node.Cin;
+        const int Ho = node.Ho, Wo = node.Wo, padTop = node.padTop, padLeft = node.padLeft;
+        for (int b = 0; b < B; b++) {
+          for (int ho = 0; ho < Ho; ho++) {
+            for (int wo = 0; wo < Wo; wo++) {
+              float* dst = vOut0 + ((b * Ho + ho) * Wo + wo) * C;
+              std::fill(dst, dst + C, 0.0f);
+              int cnt = 0;
+              for (int y = 0; y < node.kh; y++) {
+                const int hi = ho * node.sh + y - padTop;
+                if (hi < 0 || hi >= H) continue;
+                for (int x = 0; x < node.kw; x++) {
+                  const int wi = wo * node.sw + x - padLeft;
+                  if (wi < 0 || wi >= W) continue;
+                  const float* sPtr = vIn0 + ((b * H + hi) * W + wi) * C;
+                  for (int c = 0; c < C; c++) dst[c] += sPtr[c];
+                  cnt++;
+                }
+              }
+              const float inv = cnt > 0 ? 1.0f / cnt : 0.0f;
+              for (int c = 0; c < C; c++) dst[c] = applyAct(dst[c] * inv, node.act, tOut0);
+            }
+          }
+        }
+        break;
+      }
+      case OpKind::MEAN: {
+        if (tIn0->shape.size() == 4) {
+          const int B = node.B, H = node.H, W = node.W, C = node.Cin;
+          const float inv = 1.0f / static_cast<float>(H * W);
+          for (int b = 0; b < B; b++) {
+            float* dst = vOut0 + b * C;
             std::fill(dst, dst + C, 0.0f);
-            int cnt = 0;
-            for (int y = 0; y < node.kh; y++) {
-              int hi = ho * node.sh + y - padTop;
-              if (hi < 0 || hi >= H) continue;
-              for (int x = 0; x < node.kw; x++) {
-                int wi = wo * node.sw + x - padLeft;
-                if (wi < 0 || wi >= W) continue;
-                const float* sPtr = vIn0 + ((b * H + hi) * W + wi) * C;
+            for (int h = 0; h < H; h++) {
+              for (int w = 0; w < W; w++) {
+                const float* sPtr = vIn0 + ((b * H + h) * W + w) * C;
                 for (int c = 0; c < C; c++) dst[c] += sPtr[c];
-                cnt++;
               }
             }
-            float inv = cnt > 0 ? 1.0f / cnt : 0.0f;
-            for (int c = 0; c < C; c++) dst[c] = applyAct(dst[c] * inv, node.act, tOut0);
+            for (int c = 0; c < C; c++) dst[c] *= inv;
           }
         }
+        break;
       }
-    } else if (op == "MEAN") {
-      if (tIn0->shape.size() == 4) {
-        int B = tIn0->shape[0], H = tIn0->shape[1], W = tIn0->shape[2], C = tIn0->shape[3];
-        float inv = 1.0f / static_cast<float>(H * W);
-        for (int b = 0; b < B; b++) {
-          float* dst = vOut0 + b * C;
-          std::fill(dst, dst + C, 0.0f);
-          for (int h = 0; h < H; h++) {
-            for (int w = 0; w < W; w++) {
-              const float* sPtr = vIn0 + ((b * H + h) * W + w) * C;
-              for (int c = 0; c < C; c++) dst[c] += sPtr[c];
+      case OpKind::ADD: {
+        const size_t n1 = m.workspace[node.inputs[1]].size();
+        if (n1 == outN && !node.doRelu && !node.doRelu6) {
+          for (size_t i = 0; i < outN; i++) vOut0[i] = vIn0[i] + vIn1[i];
+        } else if (n1 == outN) {
+          for (size_t i = 0; i < outN; i++) vOut0[i] = applyAct(vIn0[i] + vIn1[i], node.act, tOut0);
+        } else {
+          for (size_t i = 0; i < outN; i++) vOut0[i] = applyAct(vIn0[i] + vIn1[i % n1], node.act, tOut0);
+        }
+        break;
+      }
+      case OpKind::MUL: {
+        const size_t n1 = m.workspace[node.inputs[1]].size();
+        if (n1 == outN && !node.doRelu && !node.doRelu6) {
+          for (size_t i = 0; i < outN; i++) vOut0[i] = vIn0[i] * vIn1[i];
+        } else {
+          for (size_t i = 0; i < outN; i++) vOut0[i] = applyAct(vIn0[i] * vIn1[i % n1], node.act, tOut0);
+        }
+        break;
+      }
+      case OpKind::CONCATENATION: {
+        size_t off = 0;
+        for (int32_t inIdx : node.inputs) {
+          if (inIdx < 0) continue;
+          const auto& src = m.workspace[inIdx];
+          std::memcpy(vOut0 + off, src.data(), src.size() * sizeof(float));
+          off += src.size();
+        }
+        break;
+      }
+      case OpKind::FULLY_CONNECTED: {
+        const int Out = node.Cout, In = node.Cin;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (hasAvx2Fma) fcAvx2(vIn0, vIn1, vIn2, vOut0, In, Out, node.act, tOut0);
+        else convDotScalar(vIn0, vIn1, vIn2, vOut0, In, Out, node.act, tOut0);
+#else
+        convDotScalar(vIn0, vIn1, vIn2, vOut0, In, Out, node.act, tOut0);
+#endif
+        break;
+      }
+      case OpKind::SOFTMAX: {
+        float mx = vIn0[0];
+        for (size_t i = 1; i < outN; i++) if (vIn0[i] > mx) mx = vIn0[i];
+        float sum = 0.0f;
+        for (size_t i = 0; i < outN; i++) {
+          float e = std::exp((vIn0[i] - mx) * node.beta);
+          vOut0[i] = e;
+          sum += e;
+        }
+        const float inv = 1.0f / sum;
+        for (size_t i = 0; i < outN; i++) vOut0[i] *= inv;
+        break;
+      }
+      case OpKind::LSTM: {
+        const int H = static_cast<int>(m.workspace[node.inputs[1]].size());
+        const int In = static_cast<int>(m.workspace[node.inputs[0]].size());
+        const int stride = In + H;
+        const float* hPrev = vIn1;
+        const float* wt = vIn2;
+        const float* bias = m.workspace[node.inputs[3]].data();
+        const float* cPrev = m.workspace[node.inputs[4]].data();
+        float* hOut = m.workspace[node.outputs[0]].data();
+        float* cOut = m.workspace[node.outputs[1]].data();
+        acc.resize(4 * H);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (hasAvx2Fma) {
+          lstmMatVecAvx2(vIn0, hPrev, wt, bias, acc.data(), In, H);
+        } else {
+          for (int g = 0; g < 4 * H; g++) {
+            float s = bias[g];
+            const float* row = wt + g * stride;
+            for (int i = 0; i < In; i++) s += vIn0[i] * row[i];
+            for (int j = 0; j < H; j++) s += hPrev[j] * row[In + j];
+            acc[g] = s;
+          }
+        }
+#else
+        for (int g = 0; g < 4 * H; g++) {
+          float s = bias[g];
+          const float* row = wt + g * stride;
+          for (int i = 0; i < In; i++) s += vIn0[i] * row[i];
+          for (int j = 0; j < H; j++) s += hPrev[j] * row[In + j];
+          acc[g] = s;
+        }
+#endif
+        for (int k = 0; k < H; k++) {
+          const float iG = 1.0f / (1.0f + std::exp(-acc[k]));
+          const float jG = std::tanh(acc[H + k]);
+          const float fG = 1.0f / (1.0f + std::exp(-acc[2 * H + k]));
+          const float oG = 1.0f / (1.0f + std::exp(-acc[3 * H + k]));
+          const float c = fG * cPrev[k] + iG * jG;
+          cOut[k] = c;
+          hOut[k] = oG * std::tanh(c);
+        }
+        break;
+      }
+      case OpKind::CUSTOM_BINCOUNT: {
+        std::fill(vOut0, vOut0 + outN, 0.0f);
+        const size_t n = m.workspace[node.inputs[0]].size();
+        for (size_t i = 0; i < n; i++) {
+          int idx = static_cast<int>(std::llround(vIn0[i]));
+          if (idx >= 0 && static_cast<size_t>(idx) < outN) {
+            float w = (vIn2 && i < m.workspace[node.inputs[2]].size()) ? vIn2[i] : 1.0f;
+            vOut0[idx] += w;
+          }
+        }
+        break;
+      }
+      case OpKind::CUSTOM_UNSORTED_SEG_SUM: {
+        std::fill(vOut0, vOut0 + outN, 0.0f);
+        const auto& segIds = m.workspace[node.inputs[1]];
+        const size_t numSegs = segIds.size();
+        const size_t inner = numSegs > 0 ? m.workspace[node.inputs[0]].size() / numSegs : 1;
+        for (size_t i = 0; i < numSegs; i++) {
+          int seg = static_cast<int>(std::llround(segIds[i]));
+          if (seg >= 0 && (static_cast<size_t>(seg) + 1) * inner <= outN) {
+            for (size_t j = 0; j < inner; j++) vOut0[seg * inner + j] += vIn0[i * inner + j];
+          }
+        }
+        break;
+      }
+      case OpKind::CUSTOM_NGRAM_HASH: {
+        std::fill(vOut0, vOut0 + outN, 0.0f);
+        const size_t n = m.workspace[node.inputs[0]].size();
+        for (size_t i = 0; i < std::min(n, outN); i++) {
+          uint32_t h = static_cast<uint32_t>(std::llround(vIn0[i])) * 2654435761u;
+          vOut0[i] = static_cast<float>(h % 65536u);
+        }
+        break;
+      }
+      case OpKind::CUSTOM_KMEANS_LOOKUP: {
+        std::fill(vOut0, vOut0 + outN, 0.0f);
+        if (vIn1 && !m.workspace[node.inputs[1]].empty()) {
+          const size_t tableN = m.workspace[node.inputs[1]].size();
+          const size_t nIds = m.workspace[node.inputs[0]].size();
+          const size_t dim = nIds > 0 ? outN / nIds : outN;
+          for (size_t i = 0; i < nIds; i++) {
+            size_t idx = static_cast<size_t>(std::max(0LL, std::llround(vIn0[i])));
+            if ((idx + 1) * dim <= tableN) {
+              std::memcpy(vOut0 + i * dim, vIn1 + idx * dim, dim * sizeof(float));
             }
           }
-          for (int c = 0; c < C; c++) dst[c] *= inv;
         }
+        break;
       }
-    } else if (op == "ADD") {
-      size_t n1 = m.workspace[node.inputs[1]].size();
-      for (size_t i = 0; i < outN; i++) vOut0[i] = applyAct(vIn0[i] + vIn1[i % n1], node.act, tOut0);
-    } else if (op == "MUL") {
-      size_t n1 = m.workspace[node.inputs[1]].size();
-      for (size_t i = 0; i < outN; i++) vOut0[i] = applyAct(vIn0[i] * vIn1[i % n1], node.act, tOut0);
-    } else if (op == "CONCATENATION") {
-      size_t off = 0;
-      for (int32_t inIdx : node.inputs) {
-        if (inIdx < 0) continue;
-        const auto& src = m.workspace[inIdx];
-        std::memcpy(vOut0 + off, src.data(), src.size() * sizeof(float));
-        off += src.size();
-      }
-    } else if (op == "FULLY_CONNECTED") {
-      int Out = tIn1->shape[0], In = tIn1->shape[1];
-      for (int o = 0; o < Out; o++) {
-        float sum = vIn2 ? vIn2[o] : 0.0f;
-        const float* row = vIn1 + o * In;
-        for (int i = 0; i < In; i++) sum += vIn0[i] * row[i];
-        vOut0[o] = applyAct(sum, node.act, tOut0);
-      }
-    } else if (op == "SOFTMAX") {
-      float mx = vIn0[0];
-      for (size_t i = 1; i < outN; i++) if (vIn0[i] > mx) mx = vIn0[i];
-      float sum = 0.0f;
-      for (size_t i = 0; i < outN; i++) {
-        float e = std::exp((vIn0[i] - mx) * node.beta);
-        vOut0[i] = e;
-        sum += e;
-      }
-      float inv = 1.0f / sum;
-      for (size_t i = 0; i < outN; i++) vOut0[i] *= inv;
-    } else if (op == "LSTM") {
-      int H = static_cast<int>(m.workspace[node.inputs[1]].size());
-      int In = static_cast<int>(m.workspace[node.inputs[0]].size());
-      int stride = In + H;
-      const float* hPrev = vIn1;
-      const float* wt = vIn2;
-      const float* bias = m.workspace[node.inputs[3]].data();
-      const float* cPrev = m.workspace[node.inputs[4]].data();
-      float* hOut = m.workspace[node.outputs[0]].data();
-      float* cOut = m.workspace[node.outputs[1]].data();
-      acc.resize(4 * H);
-      for (int g = 0; g < 4 * H; g++) {
-        float s = bias[g];
-        const float* row = wt + g * stride;
-        for (int i = 0; i < In; i++) s += vIn0[i] * row[i];
-        for (int j = 0; j < H; j++) s += hPrev[j] * row[In + j];
-        acc[g] = s;
-      }
-      for (int k = 0; k < H; k++) {
-        float iG = 1.0f / (1.0f + std::exp(-acc[k]));
-        float jG = std::tanh(acc[H + k]);
-        float fG = 1.0f / (1.0f + std::exp(-acc[2 * H + k]));
-        float oG = 1.0f / (1.0f + std::exp(-acc[3 * H + k]));
-        float c = fG * cPrev[k] + iG * jG;
-        cOut[k] = c;
-        hOut[k] = oG * std::tanh(c);
-      }
-    } else if (op == "CUSTOM(Bincount)") {
-      std::fill(vOut0, vOut0 + outN, 0.0f);
-      size_t n = m.workspace[node.inputs[0]].size();
-      for (size_t i = 0; i < n; i++) {
-        int idx = static_cast<int>(std::llround(vIn0[i]));
-        if (idx >= 0 && static_cast<size_t>(idx) < outN) {
-          float w = (vIn2 && i < m.workspace[node.inputs[2]].size()) ? vIn2[i] : 1.0f;
-          vOut0[idx] += w;
-        }
-      }
-    } else if (op == "CUSTOM(UnsortedSegmentSum)") {
-      std::fill(vOut0, vOut0 + outN, 0.0f);
-      const auto& segIds = m.workspace[node.inputs[1]];
-      size_t numSegs = segIds.size();
-      size_t inner = numSegs > 0 ? m.workspace[node.inputs[0]].size() / numSegs : 1;
-      for (size_t i = 0; i < numSegs; i++) {
-        int seg = static_cast<int>(std::llround(segIds[i]));
-        if (seg >= 0 && (static_cast<size_t>(seg) + 1) * inner <= outN) {
-          for (size_t j = 0; j < inner; j++) {
-            vOut0[seg * inner + j] += vIn0[i * inner + j];
-          }
-        }
-      }
-    } else if (op == "CUSTOM(NGramHash)") {
-      std::fill(vOut0, vOut0 + outN, 0.0f);
-      size_t n = m.workspace[node.inputs[0]].size();
-      for (size_t i = 0; i < std::min(n, outN); i++) {
-        uint32_t h = static_cast<uint32_t>(std::llround(vIn0[i])) * 2654435761u;
-        vOut0[i] = static_cast<float>(h % 65536u);
-      }
-    } else if (op == "CUSTOM(KmeansEmbeddingLookup)") {
-      std::fill(vOut0, vOut0 + outN, 0.0f);
-      if (vIn1 && !m.workspace[node.inputs[1]].empty()) {
-        size_t tableN = m.workspace[node.inputs[1]].size();
-        size_t nIds = m.workspace[node.inputs[0]].size();
-        size_t dim = nIds > 0 ? outN / nIds : outN;
-        for (size_t i = 0; i < nIds; i++) {
-          size_t idx = static_cast<size_t>(std::max(0LL, std::llround(vIn0[i])));
-          if ((idx + 1) * dim <= tableN) {
-            std::memcpy(vOut0 + i * dim, vIn1 + idx * dim, dim * sizeof(float));
-          }
-        }
-      }
+      default:
+        break;
     }
   }
 }
@@ -1012,13 +1489,174 @@ napi_value NapiDecodeImage(napi_env env, napi_callback_info info) {
 }
 #endif
 
+napi_value NapiRunModelSingle(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+  uint32_t id = 0;
+  napi_get_value_uint32(env, args[0], &id);
+  std::shared_ptr<TFLiteModel> mPtr;
+  {
+    std::lock_guard<std::mutex> lock(g_modelsMutex);
+    auto it = g_models.find(id);
+    if (it != g_models.end()) mPtr = it->second;
+  }
+  if (!mPtr || mPtr->inputs.empty() || mPtr->outputs.empty()) {
+    napi_throw_error(env, nullptr, "Unknown or invalid model id");
+    return nullptr;
+  }
+  TFLiteModel& m = *mPtr;
+
+  void* data = nullptr;
+  size_t blen = 0;
+  napi_typedarray_type ttype;
+  napi_get_typedarray_info(env, args[1], &ttype, &blen, &data, nullptr, nullptr);
+  int32_t inIdx = m.inputs[0];
+  if (ttype == napi_float32_array && inIdx >= 0 && static_cast<size_t>(inIdx) < m.workspace.size()) {
+    size_t cp = std::min(blen, m.workspace[inIdx].size());
+    std::memcpy(m.workspace[inIdx].data(), data, cp * sizeof(float));
+  }
+
+  executeModel(m);
+
+  const auto& vec = m.workspace[m.outputs[0]];
+  napi_value ab, ta;
+  void* abData = nullptr;
+  napi_create_arraybuffer(env, vec.size() * sizeof(float), &abData, &ab);
+  std::memcpy(abData, vec.data(), vec.size() * sizeof(float));
+  napi_create_typedarray(env, napi_float32_array, vec.size(), ab, 0, &ta);
+  return ta;
+}
+
+napi_value NapiRunCtcWindow(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value args[5];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+  uint32_t convId = 0, lstmId = 0;
+  int32_t startT = 0, endT = 28;
+  napi_get_value_uint32(env, args[0], &convId);
+  napi_get_value_uint32(env, args[1], &lstmId);
+  napi_get_value_int32(env, args[3], &startT);
+  napi_get_value_int32(env, args[4], &endT);
+
+  std::shared_ptr<TFLiteModel> convPtr, lstmPtr;
+  {
+    std::lock_guard<std::mutex> lock(g_modelsMutex);
+    auto ic = g_models.find(convId);
+    auto il = g_models.find(lstmId);
+    if (ic != g_models.end()) convPtr = ic->second;
+    if (il != g_models.end()) lstmPtr = il->second;
+  }
+  if (!convPtr || !lstmPtr || lstmPtr->inputs.size() < 5 || lstmPtr->outputs.size() < 5) {
+    napi_throw_error(env, nullptr, "Invalid conv/lstm model ids for runCtcWindow");
+    return nullptr;
+  }
+
+  TFLiteModel& mConv = *convPtr;
+  TFLiteModel& mLstm = *lstmPtr;
+
+  void* data = nullptr;
+  size_t blen = 0;
+  napi_typedarray_type ttype;
+  napi_get_typedarray_info(env, args[2], &ttype, &blen, &data, nullptr, nullptr);
+  int32_t convInIdx = mConv.inputs[0];
+  if (ttype == napi_float32_array && convInIdx >= 0 && static_cast<size_t>(convInIdx) < mConv.workspace.size()) {
+    size_t cp = std::min(blen, mConv.workspace[convInIdx].size());
+    std::memcpy(mConv.workspace[convInIdx].data(), data, cp * sizeof(float));
+  }
+
+  executeModel(mConv);
+
+  const auto& convOut = mConv.workspace[mConv.outputs[0]];
+  auto& lstmIn0 = mLstm.workspace[mLstm.inputs[0]];
+  const size_t featDim = lstmIn0.size();
+  const size_t maxSteps = featDim > 0 ? convOut.size() / featDim : 0;
+  const int32_t steps = std::min<int32_t>(endT, static_cast<int32_t>(maxSteps));
+
+  // Zero recurrent state buffers (c0, h0, c1, h1)
+  for (int s = 1; s < 5; s++) {
+    auto& st = mLstm.workspace[mLstm.inputs[s]];
+    std::fill(st.begin(), st.end(), 0.0f);
+  }
+
+  const size_t outCount = steps > 0 ? static_cast<size_t>(steps) : 0;
+  napi_value abIdx, taIdx, abProb, taProb, res;
+  void* pIdx = nullptr;
+  void* pProb = nullptr;
+  napi_create_arraybuffer(env, outCount * sizeof(int32_t), &pIdx, &abIdx);
+  napi_create_arraybuffer(env, outCount * sizeof(float), &pProb, &abProb);
+  int32_t* outIdxArr = static_cast<int32_t*>(pIdx);
+  float* outProbArr = static_cast<float*>(pProb);
+
+  constexpr float INV_3 = 1.0f / 3.0f;
+  for (int32_t t = 0; t < steps; t++) {
+    const float* feat = convOut.data() + static_cast<size_t>(t) * featDim;
+    float* dstIn = lstmIn0.data();
+    for (size_t i = 0; i < featDim; i++) {
+      dstIn[i] = feat[i] * INV_3 - 1.0f;
+    }
+
+    executeModel(mLstm);
+
+    const auto& probs = mLstm.workspace[mLstm.outputs[0]];
+    int32_t bestIdx = 0;
+    float bestP = -1.0f;
+    const size_t pLen = probs.size();
+    for (size_t k = 0; k < pLen; k++) {
+      if (probs[k] > bestP) {
+        bestP = probs[k];
+        bestIdx = static_cast<int32_t>(k);
+      }
+    }
+    outIdxArr[t] = bestIdx;
+    outProbArr[t] = bestP;
+
+    // Feed recurrent outputs [1..4] back into inputs [1..4] in-place
+    if (t + 1 < steps) {
+      for (int s = 1; s < 5; s++) {
+        const auto& srcS = mLstm.workspace[mLstm.outputs[s]];
+        auto& dstS = mLstm.workspace[mLstm.inputs[s]];
+        std::memcpy(dstS.data(), srcS.data(), std::min(srcS.size(), dstS.size()) * sizeof(float));
+      }
+    }
+  }
+
+  napi_create_typedarray(env, napi_int32_array, outCount, abIdx, 0, &taIdx);
+  napi_create_typedarray(env, napi_float32_array, outCount, abProb, 0, &taProb);
+  napi_create_object(env, &res);
+  napi_set_named_property(env, res, "indices", taIdx);
+  napi_set_named_property(env, res, "probs", taProb);
+  return res;
+}
+
+napi_value NapiFreeModel(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  uint32_t id = 0;
+  napi_get_value_uint32(env, args[0], &id);
+  bool erased = false;
+  {
+    std::lock_guard<std::mutex> lock(g_modelsMutex);
+    erased = g_models.erase(id) > 0;
+  }
+  napi_value res;
+  napi_get_boolean(env, erased, &res);
+  return res;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
     {"loadModel", nullptr, NapiLoadModel, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"freeModel", nullptr, NapiFreeModel, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"runModel", nullptr, NapiRunModel, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"runModelSingle", nullptr, NapiRunModelSingle, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"runCtcWindow", nullptr, NapiRunCtcWindow, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"decodeImage", nullptr, NapiDecodeImage, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
-  napi_define_properties(env, exports, 3, desc);
+  napi_define_properties(env, exports, 6, desc);
   return exports;
 }
 
